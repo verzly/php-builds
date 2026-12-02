@@ -1,6 +1,9 @@
 name: Windows PHP bundles
 
 on:
+  push:
+    branches: [feat/experimental-php-builds]
+    paths: [.github/workflows/windows-builds.yml]
   workflow_dispatch:
     inputs:
       php_minor:
@@ -23,6 +26,7 @@ env:
 
 jobs:
   plan:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.resolve.outputs.version }}
@@ -55,6 +59,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   windows:
+    if: github.event_name == 'workflow_dispatch'
     needs: plan
     runs-on: windows-latest
     env:
