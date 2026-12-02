@@ -1,0 +1,179 @@
+name: Windows PHP bundles
+
+on:
+  push:
+    branches: [feat/experimental-php-builds]
+    paths: [.github/workflows/windows-builds.yml]
+  workflow_dispatch:
+    inputs:
+      php_minor:
+        type: choice
+        options: ["8.1", "8.2", "8.3", "8.4", "8.5", "8.6"]
+        default: "8.5"
+      release:
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-php
+  cancel-in-progress: false
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      zip_url: ${{ steps.resolve.outputs.zip_url }}
+      zip_sha256: ${{ steps.resolve.outputs.zip_sha256 }}
+    steps:
+      - name: Resolve the latest official NTS x64 zip
+        id: resolve
+        env:
+          PHP_MINOR: ${{ inputs.php_minor }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -A 'Mozilla/5.0' -o releases.json https://windows.php.net/downloads/releases/releases.json
+          jq -e --arg minor "$PHP_MINOR" '
+            (.[$minor] // error("unknown PHP minor: " + $minor)) as $release
+            | ([ $release | to_entries[]
+                 | select(.key | test("^nts-vs[0-9]+-x64$"))
+                 | .value ][0] // error("no NTS x64 build for " + $minor)) as $target
+            | ($target.zip // error("no NTS x64 zip for " + $minor)) as $zip
+            | {
+                version: $release.version,
+                zip_path: $zip.path,
+                zip_sha256: $zip.sha256
+              }
+          ' releases.json > resolved.json
+          {
+            echo "version=$(jq -r .version resolved.json)"
+            echo "zip_url=https://windows.php.net/downloads/releases/$(jq -r .zip_path resolved.json)"
+            echo "zip_sha256=$(jq -r .zip_sha256 resolved.json)"
+          } >> "$GITHUB_OUTPUT"
+
+  windows:
+    if: github.event_name == 'workflow_dispatch'
+    needs: plan
+    runs-on: windows-latest
+    env:
+      PHP_VERSION: ${{ needs.plan.outputs.version }}
+      ZIP_URL: ${{ needs.plan.outputs.zip_url }}
+      ZIP_SHA256: ${{ needs.plan.outputs.zip_sha256 }}
+      TAG: php-${{ needs.plan.outputs.version }}-windows
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download and verify the official zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force build | Out-Null
+          curl.exe -fsSL --retry 3 -A "Mozilla/5.0" -o build/php.zip $env:ZIP_URL
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $actual = (Get-FileHash -LiteralPath build/php.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:ZIP_SHA256.ToLowerInvariant()) {
+            throw "SHA256 mismatch: expected $env:ZIP_SHA256, got $actual"
+          }
+
+      - name: Package the bundle
+        shell: pwsh
+        run: |
+          ./ci/package-windows.ps1 -Version $env:PHP_VERSION -OfficialZip build/php.zip -OutputDir build/out -SourceUrl $env:ZIP_URL -SourceSha256 $env:ZIP_SHA256
+
+      - name: Test the packaged bundle
+        shell: pwsh
+        run: |
+          ./ci/test-windows.ps1 -Root "build/out/php-$env:PHP_VERSION-windows-x64-nts" -Version $env:PHP_VERSION
+
+      - name: Test a relocated copy and PIE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = "build/out/php-$env:PHP_VERSION-windows-x64-nts"
+          $dst = "build/relocated/php-$env:PHP_VERSION-windows-x64-nts"
+          New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+          Copy-Item -LiteralPath $src -Destination $dst -Recurse
+          Remove-Item -LiteralPath $src -Recurse -Force
+          $arguments = @{ Root = $dst; Version = $env:PHP_VERSION }
+          if ($env:PHP_VERSION -notmatch '^8\.6\.') {
+            curl.exe -fsSL --retry 3 -A "Mozilla/5.0" -o build/pie.phar https://github.com/php/pie/releases/download/1.5.5/pie.phar
+            if ($LASTEXITCODE -ne 0) { throw 'PIE download failed' }
+            $pieHash = (Get-FileHash -LiteralPath build/pie.phar -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($pieHash -ne '2ca0dff6868f1b53c095625674deef38ac698588e0a25e4321cd834a5b7553bc') {
+              throw 'PIE checksum mismatch'
+            }
+            $arguments.PiePhar = (Resolve-Path -LiteralPath build/pie.phar).Path
+            $arguments.PiePackage = 'xdebug/xdebug:3.5.3'
+          }
+          ./ci/test-windows.ps1 @arguments
+
+      - name: Upload the bundle
+        if: ${{ !inputs.release }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: php-${{ needs.plan.outputs.version }}-windows-x64-nts
+          path: |
+            build/out/*.zip
+            build/out/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Create the draft release
+        if: ${{ inputs.release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --draft --title "PHP $env:PHP_VERSION (Windows x64 NTS)" --notes "Repackaged official windows.php.net PHP $env:PHP_VERSION NTS x64 build. Requires the Microsoft Visual C++ v14 Redistributable (x64). This is not a php-builds compile."
+          }
+          gh release upload $env:TAG "build/out/php-$env:PHP_VERSION-windows-x64-nts.zip" --clobber
+          gh release upload $env:TAG build/out/SHA256SUMS --clobber
+
+      - name: Verify the published asset
+        if: ${{ inputs.release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $download = 'build/published'
+          New-Item -ItemType Directory -Force $download | Out-Null
+          gh release download $env:TAG --pattern "php-$env:PHP_VERSION-windows-x64-nts.zip" --dir $download --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          $zip = Join-Path $download "php-$env:PHP_VERSION-windows-x64-nts.zip"
+          $expected = (Get-Content -LiteralPath build/out/SHA256SUMS | Select-Object -First 1).Split()[0]
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw 'Published asset SHA256 mismatch' }
+          $extract = 'build/published-extract'
+          if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+          $root = "build/published-extract/php-$env:PHP_VERSION-windows-x64-nts"
+          $arguments = @{ Root = $root; Version = $env:PHP_VERSION }
+          if (Test-Path -LiteralPath build/pie.phar) {
+            $arguments.PiePhar = (Resolve-Path -LiteralPath build/pie.phar).Path
+            $arguments.PiePackage = 'xdebug/xdebug:3.5.3'
+          }
+          ./ci/test-windows.ps1 @arguments
+
+      - name: Publish the prerelease
+        if: ${{ inputs.release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release edit $env:TAG --draft=false --prerelease
+          if ($LASTEXITCODE -ne 0) { throw 'Release publish failed' }
+          $release = gh release view $env:TAG --json isDraft,isPrerelease | ConvertFrom-Json
+          if ($release.isDraft -or -not $release.isPrerelease) {
+            throw 'Release is not a published prerelease'
+          }
